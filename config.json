@@ -1,4 +1,5 @@
 {
   "output_dir": "D:\\works\\dazuoye\\pachong\\output",
-  "input_dir": "D:\\works\\dazuoye\\pachong"
+  "input_dir": "D:\\works\\dazuoye\\pachong",
+  "output_mode": "per_file"
 }

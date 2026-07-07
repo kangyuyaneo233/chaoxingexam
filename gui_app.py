@@ -34,7 +34,11 @@ CONFIG_FILE = os.path.join(APP_DIR, 'config.json')
 # ============================================================
 def load_config():
     """读取配置文件，返回配置字典。文件不存在或损坏则返回默认配置。"""
-    defaults = {'output_dir': DEFAULT_OUTPUT_DIR, 'input_dir': APP_DIR}
+    defaults = {
+        'output_dir': DEFAULT_OUTPUT_DIR,
+        'input_dir': APP_DIR,
+        'output_mode': 'per_file'  # 'per_file' 按文件输出 | 'single_file' 合并为单文件
+    }
     try:
         if os.path.exists(CONFIG_FILE):
             with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
@@ -572,61 +576,132 @@ def scan_directory(target_dir):
 # ============================================================
 #  输出
 # ============================================================
-def output_results(results, output_dir):
-    """输出结果：每个文件独立TXT + 汇总报告。"""
-    os.makedirs(output_dir, exist_ok=True)
-
-    # 每个文件独立 TXT
-    for r in results:
-        if r['status'] not in ('ok', 'partial'):
+def _write_single_questions_block(f, q_by_type, type_order):
+    """复用：按题型顺序写出题目块（题干+选项+参考答案）。"""
+    for qt in type_order:
+        if qt not in q_by_type:
             continue
-        base_name = os.path.splitext(r['source'])[0]
-        txt_path = os.path.join(output_dir, f'{base_name}_题目答案.txt')
-        with open(txt_path, 'w', encoding='utf-8') as f:
-            f.write(f"{'作业' if r['page_type']=='homework' else '考试'}：{r['title']}\n" if r['title'] else '')
-            f.write(f"来源：{r['source']}\n")
-            f.write(f"类型：{'作业页面' if r['page_type']=='homework' else '考试页面'}\n")
-            f.write("=" * 60 + "\n\n")
-            type_order = OBJECTIVE_TYPES + SUBJECTIVE_TYPES
-            q_by_type = {}
-            for q in r['questions']:
-                q_by_type.setdefault(q['question_type'], []).append(q)
-            for qt in type_order:
-                if qt not in q_by_type:
-                    continue
-                items = q_by_type[qt]
-                f.write(f"{'─' * 30}\n  {qt}（共 {len(items)} 题）\n{'─' * 30}\n\n")
-                for q in items:
-                    f.write(f"{q['number']}. 【{q['question_type']}】{q['stem']}\n")
-                    if q['options']:
-                        for opt in q['options']:
-                            f.write(f"    {opt}\n")
-                    f.write(f"    参考答案：{q['correct_answer']}\n\n")
-            f.write("=" * 60 + f"\n  以上共 {len(r['questions'])} 道题\n")
+        items = q_by_type[qt]
+        f.write(f"{'─' * 30}\n  {qt}（共 {len(items)} 题）\n{'─' * 30}\n\n")
+        for q in items:
+            f.write(f"{q['number']}. 【{q['question_type']}】{q['stem']}\n")
+            if q['options']:
+                for opt in q['options']:
+                    f.write(f"    {opt}\n")
+            f.write(f"    参考答案：{q['correct_answer']}\n\n")
 
-    # 汇总报告（每次提取独立生成，以时间戳命名避免覆盖）
+
+def output_results(results, output_dir, mode='per_file'):
+    """
+    输出结果。
+    
+    输出模式:
+        'per_file'   — 按文件输出模式：每个源文件 → 独立 TXT + 汇总报告
+        'single_file'— 单文件输出模式：所有试题合并至一个 TXT + 汇总报告
+    
+    文件命名规则:
+        按文件模式:
+            {源文件名}_题目答案.txt          — 每题完整内容
+            batch_summary_{时间戳}.txt       — 汇总报告
+        单文件模式:
+            all_questions_{时间戳}.txt       — 全部试题合并文件
+            batch_summary_{时间戳}.txt       — 汇总报告
+    
+    目录结构:
+        {output_dir}/
+        ├── xxx_题目答案.txt       (仅 per_file 模式)
+        ├── yyy_题目答案.txt       (仅 per_file 模式)
+        ├── all_questions_xxx.txt  (仅 single_file 模式)
+        └── batch_summary_xxx.txt  (两种模式均生成)
+    """
+    os.makedirs(output_dir, exist_ok=True)
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    summary_path = os.path.join(output_dir, f'batch_summary_{timestamp}.txt')
+    timestamp_fmt = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
     ok_results = [r for r in results if r['status'] in ('ok', 'partial')]
     err_results = [r for r in results if r['status'] == 'error']
-
     homework_files = [r for r in ok_results if r['page_type'] == 'homework']
     exam_files = [r for r in ok_results if r['page_type'] == 'exam']
-
     total_questions = sum(r['statistics'].get('total', 0) for r in ok_results)
+    type_order = OBJECTIVE_TYPES + SUBJECTIVE_TYPES
 
+    # 收集实际出现的题型
     actual_types = []
-    for t in (OBJECTIVE_TYPES + SUBJECTIVE_TYPES):
+    for t in type_order:
         for r in ok_results:
             if t in r['statistics'].get('by_type', {}):
                 actual_types.append(t)
                 break
 
+    # ──────────────────────────────────────────
+    #  模式一：按文件输出（每个源文件独立TXT）
+    # ──────────────────────────────────────────
+    if mode == 'per_file':
+        for r in results:
+            if r['status'] not in ('ok', 'partial'):
+                continue
+            base_name = os.path.splitext(r['source'])[0]
+            txt_path = os.path.join(output_dir, f'{base_name}_题目答案.txt')
+            with open(txt_path, 'w', encoding='utf-8') as f:
+                if r['title']:
+                    f.write(f"{'作业' if r['page_type']=='homework' else '考试'}：{r['title']}\n")
+                f.write(f"来源：{r['source']}\n")
+                f.write(f"类型：{'作业页面' if r['page_type']=='homework' else '考试页面'}\n")
+                f.write("=" * 60 + "\n\n")
+                q_by_type = {}
+                for q in r['questions']:
+                    q_by_type.setdefault(q['question_type'], []).append(q)
+                _write_single_questions_block(f, q_by_type, type_order)
+                f.write("=" * 60 + f"\n  以上共 {len(r['questions'])} 道题\n")
+
+    # ──────────────────────────────────────────
+    #  模式二：单文件输出（全部试题合并）
+    # ──────────────────────────────────────────
+    else:
+        merged_path = os.path.join(output_dir, f'all_questions_{timestamp}.txt')
+        with open(merged_path, 'w', encoding='utf-8') as f:
+            f.write("=" * 60 + "\n")
+            f.write("        超星试题 统一输出（全部合并）\n")
+            f.write("=" * 60 + "\n\n")
+            f.write(f"提取时间: {timestamp_fmt}\n")
+            f.write(f"包含文件数: {len(ok_results)} "
+                    f"（作业: {len(homework_files)}  考试: {len(exam_files)}）\n")
+            f.write(f"试题总数: {total_questions} 道\n\n")
+
+            # 按文件分块，源文件之间用醒目的分隔板块标识
+            for idx, r in enumerate(ok_results):
+                page_label = '作业' if r['page_type'] == 'homework' else '考试'
+                f.write("\n" + "█" * 60 + "\n")
+                f.write(f"  [{idx + 1}/{len(ok_results)}] {r['source']}\n")
+                f.write(f"  页面类型: {page_label}页面"
+                        f"{'  |  ' + r['title'] if r['title'] else ''}\n")
+                f.write(f"  试题总数: {r['statistics'].get('total', 0)} 道"
+                        f"（客观题: {r['statistics'].get('objective', 0)}"
+                        f"  主观题: {r['statistics'].get('subjective', 0)}）\n")
+                f.write("█" * 60 + "\n\n")
+
+                q_by_type = {}
+                for q in r['questions']:
+                    q_by_type.setdefault(q['question_type'], []).append(q)
+                _write_single_questions_block(f, q_by_type, type_order)
+
+            f.write("\n" + "=" * 60 + f"\n  以上共 {len(ok_results)} 个文件、"
+                    f"{total_questions} 道题\n")
+
+    # ──────────────────────────────
+    #  汇总报告（两种模式均生成，以时间戳命名避免覆盖）
+    # ──────────────────────────────
+    summary_path = os.path.join(output_dir, f'batch_summary_{timestamp}.txt')
+
     with open(summary_path, 'w', encoding='utf-8') as f:
         f.write("=" * 60 + "\n")
         f.write("        超星试题 批量提取汇总报告\n")
+        if mode != 'per_file':
+            f.write("        [输出模式: 单文件合并]\n")
+        else:
+            f.write("        [输出模式: 按文件分拆]\n")
         f.write("=" * 60 + "\n\n")
-        f.write(f"提取时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write(f"提取时间: {timestamp_fmt}\n")
         f.write(f"处理文件总数: {len(results)}\n")
         f.write(f"成功: {len(ok_results)}  失败: {len(err_results)}\n")
         f.write(f"  其中作业文件: {len(homework_files)}  考试文件: {len(exam_files)}\n")
@@ -721,6 +796,7 @@ class ChaoXingExtractorGUI:
         cfg = load_config()
         self.input_dir = cfg.get('input_dir', APP_DIR)
         self.output_dir = cfg.get('output_dir', DEFAULT_OUTPUT_DIR)
+        self.output_mode = cfg.get('output_mode', 'per_file')  # 输出模式
 
         # 启动时校验输出目录
         try:
@@ -782,6 +858,19 @@ class ChaoXingExtractorGUI:
         ttk.Button(out_frame, text="打开", command=self._open_output_dir, width=5).pack(side=tk.LEFT, padx=2)
         out_entry.bind('<Return>', lambda e: self._apply_output_dir())
         out_entry.bind('<FocusOut>', lambda e: self._apply_output_dir())
+
+        # ── 输出模式选择 ──
+        mode_frame = ttk.Frame(self.root, padding=(12, 3))
+        mode_frame.pack(fill=tk.X)
+        ttk.Label(mode_frame, text="输出模式:", style='Heading.TLabel').pack(side=tk.LEFT)
+
+        self.output_mode_var = tk.StringVar(value=self.output_mode)
+        ttk.Radiobutton(mode_frame, text="按文件输出（每个源文件→独立TXT）",
+                        variable=self.output_mode_var, value='per_file',
+                        command=self._on_mode_changed).pack(side=tk.LEFT, padx=(8, 12))
+        ttk.Radiobutton(mode_frame, text="单文件输出（全部试题合并至同一文件）",
+                        variable=self.output_mode_var, value='single_file',
+                        command=self._on_mode_changed).pack(side=tk.LEFT, padx=(0, 10))
 
         # ── 搜索与筛选栏 ──
         filter_frame = ttk.Frame(self.root, padding=(12, 3))
@@ -905,11 +994,20 @@ class ChaoXingExtractorGUI:
             messagebox.showerror("目录错误", f"无法使用该输出目录:\n{e}")
             self.out_dir_var.set(self.output_dir)
 
+    def _on_mode_changed(self):
+        """输出模式切换时保存配置并记录日志。"""
+        new_mode = self.output_mode_var.get()
+        self.output_mode = new_mode
+        self._save_current_config()
+        mode_label = '按文件输出' if new_mode == 'per_file' else '单文件合并输出'
+        self._log(f"[配置] 输出模式已切换为: {mode_label}")
+
     def _save_current_config(self):
         """保存当前设置到配置文件。"""
         save_config({
             'output_dir': self.output_dir,
-            'input_dir': self.input_dir
+            'input_dir': self.input_dir,
+            'output_mode': self.output_mode_var.get()
         })
 
     def _open_output_dir(self):
@@ -1071,7 +1169,7 @@ class ChaoXingExtractorGUI:
                 self._log(f"[输出] 正在生成报告到 {self.output_dir} ...")
                 # 确保输出目录在生成时再次校验（防止运行中被删除）
                 validate_output_dir(self.output_dir)
-                summary_path = output_results(results, self.output_dir)
+                summary_path = output_results(results, self.output_dir, mode=self.output_mode_var.get())
                 self._log(f"  → 汇总报告: {summary_path}")
 
                 ok_count = len(ok_results)
@@ -1110,8 +1208,9 @@ class ChaoXingExtractorGUI:
                     self.stop_btn.configure(state=tk.DISABLED)
                     self.progress_label.configure(text='就绪')
                 elif msg_type == 'update_status':
+                    mode_label = '按文件输出' if self.output_mode_var.get() == 'per_file' else '单文件合并'
                     self.output_status_label.configure(
-                        text=f"输出: {self.output_dir}  ✓可写")
+                        text=f"输出: {self.output_dir}  ✓可写  |  模式: {mode_label}")
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
